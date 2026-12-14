@@ -1,0 +1,185 @@
+# vLLM (quantized) + Prometheus + Grafana.
+# All settings come from the .env file next to this file.
+# Requires Docker Compose v2.23.1+ (inline "configs: content:").
+# Run:  docker compose up -d
+
+services:
+  vllm:
+    image: ${VLLM_IMAGE}
+    container_name: vllm
+    ports:
+      - "${VLLM_PORT}:8000"
+    volumes:
+      - ${HF_CACHE_DIR}:/root/.cache/huggingface
+    environment:
+      - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN}
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    command: >
+      --model ${MODEL}
+      --quantization ${QUANTIZATION}
+      --max-model-len ${MAX_MODEL_LEN}
+      --gpu-memory-utilization ${GPU_MEMORY_UTILIZATION}
+      --host 0.0.0.0
+      --port 8000
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 20
+      start_period: 300s   # first start downloads the model
+    restart: unless-stopped
+
+  prometheus:
+    image: ${PROMETHEUS_IMAGE}
+    container_name: prometheus
+    ports:
+      - "${PROMETHEUS_PORT}:9090"
+    volumes:
+      - prometheus_data:/prometheus
+    configs:
+      - source: prometheus_config
+        target: /etc/prometheus/prometheus.yml
+    depends_on:
+      - vllm
+    restart: unless-stopped
+
+  grafana:
+    image: ${GRAFANA_IMAGE}
+    container_name: grafana
+    ports:
+      - "${GRAFANA_PORT}:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_USER}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD}
+    volumes:
+      - grafana_data:/var/lib/grafana
+    configs:
+      - source: grafana_datasource
+        target: /etc/grafana/provisioning/datasources/datasource.yml
+      - source: grafana_dashboard_provider
+        target: /etc/grafana/provisioning/dashboards/provider.yml
+      - source: grafana_dashboard
+        target: /var/lib/grafana/dashboards/vllm-dashboard.json
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+volumes:
+  prometheus_data:
+  grafana_data:
+
+configs:
+  prometheus_config:
+    content: |
+      global:
+        scrape_interval: 5s
+        evaluation_interval: 15s
+      scrape_configs:
+        - job_name: vllm
+          metrics_path: /metrics
+          static_configs:
+            - targets: ["vllm:8000"]
+
+  grafana_datasource:
+    content: |
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          uid: prometheus
+          type: prometheus
+          access: proxy
+          url: http://prometheus:9090
+          isDefault: true
+          editable: false
+
+  grafana_dashboard_provider:
+    content: |
+      apiVersion: 1
+      providers:
+        - name: vllm
+          orgId: 1
+          folder: ""
+          type: file
+          disableDeletion: false
+          allowUiUpdates: true
+          options:
+            path: /var/lib/grafana/dashboards
+
+  grafana_dashboard:
+    content: |
+      {
+        "uid": "vllm-overview",
+        "title": "vLLM Overview",
+        "tags": ["vllm", "llm"],
+        "timezone": "browser",
+        "schemaVersion": 39,
+        "version": 1,
+        "refresh": "5s",
+        "time": { "from": "now-30m", "to": "now" },
+        "panels": [
+          {
+            "id": 1, "type": "timeseries", "title": "Requests running / waiting",
+            "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+            "datasource": { "type": "prometheus", "uid": "prometheus" },
+            "targets": [
+              { "refId": "A", "expr": "vllm:num_requests_running", "legendFormat": "running" },
+              { "refId": "B", "expr": "vllm:num_requests_waiting", "legendFormat": "waiting" }
+            ]
+          },
+          {
+            "id": 2, "type": "timeseries", "title": "KV cache usage",
+            "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+            "datasource": { "type": "prometheus", "uid": "prometheus" },
+            "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0, "max": 1 }, "overrides": [] },
+            "targets": [
+              { "refId": "A", "expr": "vllm:kv_cache_usage_perc or vllm:gpu_cache_usage_perc", "legendFormat": "KV cache" }
+            ]
+          },
+          {
+            "id": 3, "type": "timeseries", "title": "Token throughput (tokens/s)",
+            "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+            "datasource": { "type": "prometheus", "uid": "prometheus" },
+            "targets": [
+              { "refId": "A", "expr": "sum(rate(vllm:prompt_tokens_total[1m]))", "legendFormat": "prompt" },
+              { "refId": "B", "expr": "sum(rate(vllm:generation_tokens_total[1m]))", "legendFormat": "generation" }
+            ]
+          },
+          {
+            "id": 4, "type": "timeseries", "title": "Requests completed / s",
+            "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+            "datasource": { "type": "prometheus", "uid": "prometheus" },
+            "targets": [
+              { "refId": "A", "expr": "sum by (finished_reason) (rate(vllm:request_success_total[1m]))", "legendFormat": "{{finished_reason}}" }
+            ]
+          },
+          {
+            "id": 5, "type": "timeseries", "title": "Time to first token (p50 / p95 / p99)",
+            "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+            "datasource": { "type": "prometheus", "uid": "prometheus" },
+            "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+            "targets": [
+              { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[1m])))", "legendFormat": "p50" },
+              { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[1m])))", "legendFormat": "p95" },
+              { "refId": "C", "expr": "histogram_quantile(0.99, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[1m])))", "legendFormat": "p99" }
+            ]
+          },
+          {
+            "id": 6, "type": "timeseries", "title": "End-to-end latency (p50 / p95 / p99)",
+            "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+            "datasource": { "type": "prometheus", "uid": "prometheus" },
+            "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+            "targets": [
+              { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le) (rate(vllm:e2e_request_latency_seconds_bucket[1m])))", "legendFormat": "p50" },
+              { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(vllm:e2e_request_latency_seconds_bucket[1m])))", "legendFormat": "p95" },
+              { "refId": "C", "expr": "histogram_quantile(0.99, sum by (le) (rate(vllm:e2e_request_latency_seconds_bucket[1m])))", "legendFormat": "p99" }
+            ]
+          }
+        ]
+      }
